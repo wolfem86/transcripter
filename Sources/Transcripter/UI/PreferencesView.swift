@@ -9,6 +9,11 @@ struct PreferencesView: View {
     @State private var whisperBinaryPath: String = AppSettings.shared.whisperBinaryPath
     @State private var whisperModelPath: String = AppSettings.shared.whisperModelPath ?? ""
 
+    @State private var diarizerBinaryPath: String = AppSettings.shared.diarizerBinaryPath
+    @State private var diarizerSegmentationModelPath: String = AppSettings.shared.diarizerSegmentationModelPath ?? ""
+    @State private var diarizerEmbeddingModelPath: String = AppSettings.shared.diarizerEmbeddingModelPath ?? ""
+    @State private var diarizationClusterThresholdText: String = String(AppSettings.shared.diarizationClusterThreshold)
+
     // `nil` represents "System Default" -- i.e. no preference stored, and
     // MicCaptureManager falls back to whatever CoreAudio's default input
     // device is at recording time, same as before this feature existed.
@@ -67,6 +72,30 @@ struct PreferencesView: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
 
+            Divider()
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Speaker separation for \"Other\" (optional)").font(.caption).foregroundStyle(.secondary)
+                Text("Leave these three blank (the default) to keep the current behavior: everyone besides you shows up as one undifferentiated \"Other\". Run Scripts/install_diarizer.sh to build a local, fully offline speaker separator and download its models, then paste the paths it prints below. Runs entirely on this Mac -- no network calls, no per-call cost, same one-time local setup as whisper.cpp above.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                TextField("sherpa-onnx-offline-speaker-diarization (or full path)", text: $diarizerBinaryPath)
+                    .textFieldStyle(.roundedBorder)
+                TextField("/path/to/sherpa-onnx-pyannote-segmentation-3-0/model.onnx", text: $diarizerSegmentationModelPath)
+                    .textFieldStyle(.roundedBorder)
+                TextField("/path/to/embedding model (.onnx)", text: $diarizerEmbeddingModelPath)
+                    .textFieldStyle(.roundedBorder)
+
+                HStack(spacing: 6) {
+                    Text("Cluster threshold").font(.caption2).foregroundStyle(.secondary)
+                    TextField("0.9", text: $diarizationClusterThresholdText)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 56)
+                    Text("higher = fewer/coarser speakers, lower = more/finer").font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+
             HStack {
                 Spacer()
                 Button("Cancel") { isPresented = false }
@@ -74,12 +103,18 @@ struct PreferencesView: View {
                     AppSettings.shared.whisperBinaryPath = whisperBinaryPath
                     AppSettings.shared.whisperModelPath = whisperModelPath
                     AppSettings.shared.preferredInputDeviceUID = selectedInputDeviceUID
+                    AppSettings.shared.diarizerBinaryPath = diarizerBinaryPath
+                    AppSettings.shared.diarizerSegmentationModelPath = diarizerSegmentationModelPath.isEmpty ? nil : diarizerSegmentationModelPath
+                    AppSettings.shared.diarizerEmbeddingModelPath = diarizerEmbeddingModelPath.isEmpty ? nil : diarizerEmbeddingModelPath
+                    if let threshold = Double(diarizationClusterThresholdText) {
+                        AppSettings.shared.diarizationClusterThreshold = threshold
+                    }
                     isPresented = false
                 }
                 .buttonStyle(.borderedProminent)
             }
         }
         .padding(20)
-        .frame(width: 380)
+        .frame(width: 420)
     }
 }

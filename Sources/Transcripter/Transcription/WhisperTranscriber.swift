@@ -33,7 +33,24 @@ final class WhisperTranscriber {
     private static func isNonSpeechPlaceholder(_ text: String) -> Bool {
         let isBracketed = (text.hasPrefix("[") && text.hasSuffix("]"))
             || (text.hasPrefix("(") && text.hasSuffix(")"))
-        return isBracketed
+        return isBracketed || isPunctuationOnly(text)
+    }
+
+    /// Defensive backstop, not currently expected to trigger in normal use:
+    /// confirmed by testing that whisper.cpp run with `-sns` (suppress
+    /// non-speech tokens) can collapse real, audible speech down to a lone
+    /// "." per segment instead of either transcribing it or falling back to
+    /// a bracketed placeholder -- an entire ~51-minute real call's mic
+    /// channel came back as almost nothing but "." even though the speaker
+    /// was clearly talking the whole time (confirmed by listening to the
+    /// raw WAV directly). `-sns` has since been removed from the whisper.cpp
+    /// invocation below because of this, but this filter stays as a
+    /// second line of defense: text with no letters or digits at all isn't
+    /// something someone said, whatever produced it.
+    private static func isPunctuationOnly(_ text: String) -> Bool {
+        let stripped = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !stripped.isEmpty else { return false }
+        return !stripped.contains { $0.isLetter || $0.isNumber }
     }
 
     /// whisper (upstream and .cpp both) is known to occasionally repeat a
@@ -96,14 +113,36 @@ final class WhisperTranscriber {
 
         async let micSegments = transcribeChannel(fileURL: micURL, speaker: .me, modelPath: modelPath)
         async let otherSegments = transcribeChannel(fileURL: systemURL, speaker: .other, modelPath: modelPath)
-        let (mine, theirsRaw) = try await (micSegments, otherSegments)
+        // Diarization runs against the same raw system.wav independently of
+        // (and concurrently with) whisper -- it only needs the audio, not
+        // whisper's output -- so there's no reason to make it wait its turn.
+        // It never throws (see DiarizationRunner.diarize), so it's safe to
+        // await alongside the two throwing whisper runs above without
+        // needing its own separate error handling here.
+        async let diarizedRawSegments = DiarizationRunner.diarize(fileURL: systemURL)
+
+        let (mine, theirsRaw, diarizedRaw) = try await (micSegments, otherSegments, diarizedRawSegments)
         let theirs = Self.applyTimeOffset(systemAudioTimeOffsetSeconds, to: theirsRaw)
+        // Both whisper's "Other" segments and sherpa-onnx's diarized
+        // segments start out on system.wav's own uncorrected internal
+        // clock, since both tools just process that one raw file -- so the
+        // same skew correction has to be applied to both before comparing
+        // them, or DiarizationRunner.applyLabels would be matching
+        // segments against the wrong points in time.
+        let diarized = DiarizationRunner.applyTimeOffset(systemAudioTimeOffsetSeconds, to: diarizedRaw)
 
         if systemAudioTimeOffsetSeconds != 0 {
             Log.transcription.info("Shifted Other-channel timestamps by \(systemAudioTimeOffsetSeconds, privacy: .public)s to correct for capture-start skew between mic and system audio.")
         }
 
-        let merged = TranscriptMerger.merge(mine, theirs)
+        let theirsLabeled = DiarizationRunner.applyLabels(to: theirs, diarized: diarized)
+        let diarizationApplied = theirsLabeled.contains { $0.otherSpeakerIndex != nil }
+        if diarizationApplied {
+            let speakerCount = Set(theirsLabeled.compactMap(\.otherSpeakerIndex)).count
+            Log.transcription.info("Speaker separation for Other labeled \(speakerCount, privacy: .public) distinct voice(s) this call.")
+        }
+
+        let merged = TranscriptMerger.merge(mine, theirsLabeled)
 
         return Transcript(
             sessionId: sessionId,
@@ -112,7 +151,7 @@ final class WhisperTranscriber {
             durationSeconds: endedAt.timeIntervalSince(startedAt),
             segments: merged,
             whisperModel: (modelPath as NSString).lastPathComponent,
-            limitations: Transcript.defaultLimitations
+            limitations: Transcript.limitations(diarizationApplied: diarizationApplied)
         )
     }
 
@@ -126,12 +165,54 @@ final class WhisperTranscriber {
         let outputPrefix = fileURL.deletingPathExtension().path // whisper.cpp appends ".json" itself
         let binary = AppSettings.shared.whisperBinaryPath
 
-        try await run(binary: binary, args: [
+        try await ProcessRunner.run(binary: binary, args: [
             "-m", modelPath,
             "-f", fileURL.path,
             "-oj",
             "-of", outputPrefix,
-            "-l", "en"
+            "-l", "en",
+            // Confirmed by testing: a short (~1-2s) speech burst surrounded
+            // by long stretches of silence -- exactly the shape of a real
+            // "other" channel between utterances, or any short test clip --
+            // can get transcribed as a literal "[Music]"/"[Silence]" token
+            // rather than the actual words, even when the underlying audio
+            // clearly has real speech in it (verified against the raw WAV's
+            // waveform energy, which lined up exactly with the missed
+            // utterances).
+            //   -nth  lowers the no-speech-probability threshold (default
+            //         0.60) that decides whether a segment gets treated as
+            //         speech in the first place -- 0.60 was too conservative
+            //         for brief, isolated bursts in an otherwise-quiet
+            //         channel. Validated safe via a controlled A/B/C test on
+            //         a real ~51-minute call (see below): with -nth 0.3
+            //         alone, output was essentially identical to stock
+            //         whisper.cpp defaults -- full, correct dialogue, no
+            //         regressions.
+            //
+            // -sns (suppress non-speech tokens) was also tried here, on the
+            // theory that forcing whisper to attempt real words instead of
+            // bailing into a bracketed non-speech guess would help. It does
+            // NOT belong here and must not be re-added: on a real, long,
+            // two-way call, -sns caused whisper.cpp to collapse nearly the
+            // entire mic channel into a wall of literal "." segments instead
+            // of transcribing audible, back-and-forth speech (~473 of 476
+            // segments were bare "."). This was confirmed both by manually
+            // inspecting the JSON and by the user directly listening to the
+            // raw mic.wav and confirming it was full of real conversation
+            // the whole way through. A controlled comparison of the same
+            // WAV run three ways -- stock defaults, -nth 0.3 alone, and
+            // -sns -nth 0.3 together -- isolated -sns as the sole cause:
+            // the first two produced matching, correct transcripts; only
+            // the one with -sns produced the "." wall. isNonSpeechPlaceholder
+            // below has a defensive isPunctuationOnly() backstop in case
+            // this symptom ever reappears, but the real fix is simply not
+            // passing this flag.
+            "-nth", "0.3",
+            // Cuts down how much whisper.cpp prints to stdout in the first
+            // place -- a smaller, secondary defense alongside actually
+            // draining the pipe now (see ProcessRunner), which is the real
+            // fix for the hang this was found alongside.
+            "-np"
         ])
 
         let jsonURL = URL(fileURLWithPath: outputPrefix + ".json")
@@ -178,41 +259,10 @@ final class WhisperTranscriber {
         return deduped
     }
 
-    private func run(binary: String, args: [String]) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let process = Process()
-            let stderrPipe = Pipe()
-            process.standardError = stderrPipe
-            process.standardOutput = Pipe()
-
-            if binary.contains("/") {
-                process.executableURL = URL(fileURLWithPath: binary)
-                process.arguments = args
-            } else {
-                // Resolve via the user's shell PATH (e.g. a Homebrew-installed whisper-cli).
-                process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-                process.arguments = [binary] + args
-            }
-
-            process.terminationHandler = { proc in
-                if proc.terminationStatus == 0 {
-                    continuation.resume(returning: ())
-                } else {
-                    let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-                    let errString = String(data: errData, encoding: .utf8) ?? "unknown error"
-                    continuation.resume(throwing: TranscriptionError(
-                        message: "whisper exited with status \(proc.terminationStatus): \(errString)"
-                    ))
-                }
-            }
-
-            do {
-                try process.run()
-            } catch {
-                continuation.resume(throwing: error)
-            }
-        }
-    }
+    // Subprocess execution (Process/Pipe management, including the
+    // continuous-drain fix for the pipe-full hang bug found on real long
+    // calls) now lives in ProcessRunner, shared with DiarizationRunner --
+    // see that type's doc comment for the full story.
 }
 
 /// Matches whisper.cpp's `-oj` (output JSON) format:

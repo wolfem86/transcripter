@@ -58,6 +58,96 @@ switch which one Transcripter points at in Preferences.
 
 The script prints the two paths you'll need next.
 
+## 1b. (Optional) Build local speaker separation for "Other"
+
+Skip this entirely if you're fine with everyone besides you showing up as a
+single "Other" -- that's the default, and nothing else in setup depends on
+this step. If you want multiple other participants split into "Other 1",
+"Other 2", etc. instead:
+
+```bash
+Scripts/install_diarizer.sh
+```
+
+This clones and builds [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)
+into `~/sherpa-onnx` and downloads two small models it needs. It reuses the
+same `cmake`/Xcode Command Line Tools you already installed for step 1, but
+the build itself takes noticeably longer than whisper.cpp's did (it pulls in
+ONNX Runtime too) -- several minutes is normal, not stuck.
+
+The script prints three paths at the end; you'll paste those into
+Preferences in step 5 below. This is entirely local and offline once
+installed -- no network calls, no per-call cost, nothing like a cloud API
+subscription. It's a one-time model download, same story as whisper.cpp.
+
+**Before trusting it inside the app, sanity-check it directly.** This is
+worth doing once, and it's fast: run the diarizer binary by hand against a
+`system.wav` you already have (e.g. from
+`~/Library/Application Support/Transcripter/Recordings/<sessionId>/`)
+instead of waiting on a full app rebuild to see if it's working:
+
+```bash
+~/sherpa-onnx/build/bin/sherpa-onnx-offline-speaker-diarization \
+  --segmentation.pyannote-model=~/sherpa-onnx/models/sherpa-onnx-pyannote-segmentation-3-0/model.onnx \
+  --embedding.model=~/sherpa-onnx/models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx \
+  --clustering.cluster-threshold=0.9 \
+  "/path/to/system.wav" \
+  > ~/Desktop/diarization_check.txt
+```
+
+Each line of output looks like `112.300 -- 113.819 speaker_00` -- a
+segment's start/end time and which voice cluster it was assigned to. On a
+call with one other participant, you should see one cluster covering the
+large majority of the total speech time, with at most a handful of small
+stray fragments -- if you instead see dozens of different `speaker_NN`
+labels each appearing once or twice, something's off (try raising
+`--clustering.cluster-threshold` further, e.g. 0.95).
+
+**Make sure that `"/path/to/system.wav"` is actually `system.wav`, not
+`mic.wav`.** They sit side by side in the same session folder and the
+command above only differs by filename -- easy to grab the wrong one by
+habit, especially since `mic.wav` is usually the more recently-viewed file.
+Run `ls -la` on the exact path first if there's any doubt, and double-check
+the printed path in your terminal before hitting enter. This isn't a
+hypothetical mix-up: it's exactly what happened during this feature's own
+development testing (see the cluster-threshold doc comment in
+`AppSettings.swift` and the "Known bug" section of `docs/ARCHITECTURE.md`
+for the full story) -- both validation runs meant to sanity-check the
+default threshold were accidentally run against `mic.wav`, which also
+contains real acoustic bleed-through of the other participant's voice and
+so isn't a fair stand-in for `system.wav`. That's why the app's current
+default (0.9) should be treated as "better than 0.5, which is definitively
+too low," not as a fully validated correct value -- and why running this
+exact check yourself, against a confirmed `system.wav`, is genuinely useful
+rather than redundant. It has not yet been tested against a call with more
+than one real other participant, which is the harder and more important
+case -- if you have one, running this check against it (ideally with
+`Scripts/inspect_diarization.py`, below) is the most useful next test.
+
+Once you have real diarization output, `Scripts/inspect_diarization.py`
+shows you what was actually said in each cluster, not just timestamps --
+useful for judging by eye whether the split is right, and for tuning
+`--clustering.cluster-threshold` from something concrete instead of
+guessing:
+
+```bash
+Scripts/inspect_diarization.py \
+  --system-json "/path/to/system.json" \
+  --diarization-txt ~/Desktop/diarization_check.txt
+```
+
+`system.json` is whisper's own transcription of that session's
+`system.wav` (already sitting in the same recording folder if you've ever
+recorded and transcribed that session through the app; otherwise produce
+one with `whisper-cli ... -f system.wav -oj -of system`, see the
+troubleshooting section below for the exact flags). The script prints, per
+ranked cluster ("Other 1", "Other 2", ...), every line of transcribed
+speech attributed to it, plus any whisper segments that didn't overlap any
+diarized cluster, plus a chronological view flagging every point the
+speaker assignment changes -- so you can read straight through and judge
+"does this actually look like the same-vs-different person switching here"
+rather than trusting cluster IDs blind.
+
 ## 2. Build the app
 
 ```bash
@@ -170,6 +260,13 @@ here instead of leaving it on System Default -- it removes the guesswork
 entirely rather than just detecting the mismatch after a bad recording. Hit
 **Refresh** if a Bluetooth headset you just turned on isn't in the list yet.
 
+If you ran step 1b above, also paste the three paths `Scripts/install_diarizer.sh`
+printed into **Speaker separation for "Other"**: the diarizer binary path,
+the segmentation model path, and the embedding model path. Leave all three
+blank (the default) if you skipped 1b or want to keep "Other" as one
+undifferentiated speaker -- this section is entirely optional and doesn't
+affect anything else in Preferences.
+
 Click **Save**.
 
 ## 6. Choose where transcripts get saved
@@ -259,10 +356,33 @@ the build output first — see the note at the end of section 3.
   way of labeling stretches of near-silence or non-speech noise; it doesn't
   emit empty text for those, it emits a placeholder token instead. This is
   filtered out automatically before the transcript is written, so if you're
-  seeing it, check that you're on a build that includes this fix (added
-  alongside the acoustic-echo-cancellation change). It's most common on a
-  channel that's mostly quiet — e.g. the "other" channel during a short or
-  one-sided test — and isn't itself a sign anything is broken.
+  seeing it, check that you're on a build that includes this fix. It's most
+  common on a channel that's mostly quiet — e.g. the "other" channel during
+  a short or one-sided test — and isn't itself a sign anything is broken.
+- **A real utterance is just missing from a channel entirely** (not shown
+  as `[silence]`, just... not there) — confirmed by testing: a short speech
+  burst surrounded by a lot of silence (very common for a one-sided test, or
+  for the normal gaps between someone else's turns on a live call) can get
+  whisper to transcribe it as `[Music]`/`[Silence]` instead of the actual
+  words, even when the raw audio clearly has speech in it. Since that then
+  gets filtered as a non-speech placeholder (the bullet above), the real
+  words just silently disappear. Fixed by running whisper.cpp with a
+  lowered `-nth 0.3` (no-speech threshold, down from whisper's default
+  0.60, which was too conservative for short isolated bursts). Make sure
+  you're on a build that includes this fix; if you still see a dropped
+  utterance after that, check the raw per-channel JSON in the session's
+  recording folder (`mic.json` / `system.json`) to confirm whether whisper
+  produced *any* segment for that stretch of audio at all, and send that
+  along for troubleshooting.
+  (An earlier build also added `-sns`, suppress non-speech tokens, to push
+  harder on this same problem. That was tested on a real, long call and
+  found to backfire badly -- it caused whisper to collapse genuine
+  back-and-forth dialogue into a wall of meaningless `"."` segments instead
+  of transcribing it. `-sns` has been removed; `-nth 0.3` alone was
+  confirmed safe via a controlled comparison and is the only flag change
+  kept. If you're troubleshooting an older build and see a channel that's
+  almost entirely `"."` characters instead of real text, that's this bug --
+  update to a build without `-sns`.)
 - **Screen Recording dialog keeps reappearing even though the toggle is
   already on in System Settings** — signature mismatch from ad-hoc signing;
   do step 3 (stable signing certificate) above.
@@ -333,9 +453,43 @@ the build output first — see the note at the end of section 3.
   transcript but was really a device-selection issue upstream of
   Transcripter entirely. The device picker addresses that directly instead
   of relying on `System Settings > Sound > Input` being set correctly.
+- **"Transcribing…" never finishes on a real (long) call, even though
+  short tests worked fine** — this was a real bug, fixed: whisper.cpp's
+  output was piped into memory but nothing ever read it, and once that
+  filled up (which only happens on long enough output -- i.e. a real call,
+  not a short test), whisper.cpp would block forever and the app would wait
+  on it forever. Make sure you're on a build that includes this fix. If you
+  hit this on an older build, nothing is lost -- `mic.wav`/`system.wav` are
+  fully written before transcription starts, so you can always get your
+  transcript by killing the stuck process and running whisper.cpp directly:
+  ```bash
+  # find and kill the stuck one
+  ps aux | grep whisper-cli
+  kill <pid>
+  # then transcribe each channel yourself
+  cd ~/Library/Application\ Support/Transcripter/Recordings/<sessionId>
+  /Users/mike/whisper.cpp/build/bin/whisper-cli -m /Users/mike/whisper.cpp/models/ggml-base.en.bin -f mic.wav -oj -of mic -l en -nth 0.3 -np
+  /Users/mike/whisper.cpp/build/bin/whisper-cli -m /Users/mike/whisper.cpp/models/ggml-base.en.bin -f system.wav -oj -of system -l en -nth 0.3 -np
+  ```
+  That reproduces exactly what the app does per channel and leaves you with
+  `mic.json`/`system.json` to read directly (they won't be merged into one
+  speaker-labeled transcript without the app, but the content is all there).
 - **whisper.cpp build fails** — most commonly a missing `cmake`
   (`brew install cmake`) or missing Xcode Command Line Tools
   (`xcode-select --install`).
+- **`Scripts/install_diarizer.sh` fails, or "Other" never splits into
+  "Other 1"/"Other 2" even with a second participant** — this is optional
+  and brand new (see step 1b); if you skipped it, that's expected --
+  nothing about speaker separation runs unless all three Preferences fields
+  are filled in. If you did run it and it failed, send back the exact error
+  from the script output. If it built fine and the paths are set in
+  Preferences but "Other" still isn't splitting, check Console/the app log
+  for a line starting with "Speaker separation for Other" -- it logs
+  exactly why it skipped (not configured, model file missing, or the
+  sherpa-onnx process itself failed) rather than failing silently. This
+  feature only ever adds "Other 1"/"Other 2" labels on top of the existing
+  transcript -- if it doesn't work, you're no worse off than before it
+  existed, just back to plain "Other".
 - **App won't open ("unidentified developer")** — right-click the `.app` →
   **Open** once to bypass Gatekeeper for local (non-notarized) builds.
 

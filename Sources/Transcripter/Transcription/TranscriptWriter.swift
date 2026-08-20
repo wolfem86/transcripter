@@ -41,7 +41,7 @@ enum TranscriptWriter {
         lines.append("## Transcript")
         lines.append("")
         for segment in transcript.segments {
-            lines.append("**\(segment.speaker.label)** [\(formatTimestamp(segment.startSeconds))]: \(segment.text)")
+            lines.append("**\(segment.displayLabel)** [\(formatTimestamp(segment.startSeconds))]: \(segment.text)")
             lines.append("")
         }
         return lines.joined(separator: "\n")

@@ -38,3 +38,40 @@
 **Me** [03:58]: I think that covers everything. I'll send the updated deck around by end of day.
 
 **Other** [04:03]: Sounds great, talk soon.
+
+---
+
+## With speaker separation for "Other" enabled
+
+If local speaker separation is configured (`Scripts/install_diarizer.sh` +
+Preferences -- see docs/SETUP.md), a call with more than one other
+participant renders like this instead, and the limitations section reflects
+that it actually ran:
+
+```
+## Known limitations
+
+- Other-channel speakers were separated using local, fully offline acoustic
+  voice clustering (DiarizationRunner) -- not the calling app's own
+  participant identity, and not verified who's who. This clusters voices
+  within a single already-mixed-down audio stream, so it's less reliable
+  than a tool with per-participant platform access, especially with
+  overlapping speech or similar-sounding voices. "Other 1"/"Other 2"/etc.
+  are consistent within this one recording only -- they don't correspond to
+  the same person across different calls.
+- On a Mac without headphones, ...
+
+## Transcript
+
+**Me** [00:00]: Hey both, thanks for hopping on.
+
+**Other 1** [00:02]: No problem, glad we could make it work.
+
+**Other 2** [00:05]: Yeah, happy to be here.
+
+**Me** [00:08]: So let's start with where we left off last time...
+```
+
+A single-other-participant call looks identical either way -- "Other 1" only
+shows up once diarization actually distinguishes more than one voice on that
+channel; otherwise segments stay plain "Other", same as always.
